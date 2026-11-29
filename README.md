@@ -4,6 +4,13 @@
 **Arduino 초음파 거리 센서**를 하나로 묶어 운전자의 위험 상태를 판단하는 Python 프로젝트입니다.
 차선 인식은 Gazebo 시뮬레이터(ROS2) 위의 주행 화면에서 동작합니다.
 
+## 팀원
+
+| 이름 |
+|---|
+| 김하민 |
+| 문상우 |
+
 ![낮 차선 인식](demo/screenshots/낮%20차선%20인식.png)
 
 ---
@@ -57,6 +64,7 @@ lane_binary_sender.py  ──UDP 5005──▶ final_arduino_fusion.py  ◀─�
 | `gazebo/` | Gazebo 시뮬레이션 월드 (낮 / 밤) |
 | `demo/` | 시연 영상(Case1~4, 방향지시등, 색상 인식) 및 스크린샷 |
 | `practice/` | 초기 차선 검출 연습 코드 |
+| `history/` | 개발 과정의 중간 버전들 (차선 검출 v1~v7, 모니터링 UI·YOLO·COM4 연동 수정판 등) |
 | `README_실행순서.txt` | 원본 실행 메모 |
 
 ## 실행 방법

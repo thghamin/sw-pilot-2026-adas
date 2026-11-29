@@ -1,0 +1,1052 @@
+"""
+Driver Monitoring System (v2)
+- Drowsiness: EAR + continuous eye-closed time + closure frequency
+- Gaze: iris position -> LEFT/CENTER/RIGHT
+- Phone: YOLO + hand proximity + hold time + gaze time
+- No PERCLOS
+- With Arduino/Gazebo integration
+"""
+import cv2
+import math
+import time
+import statistics
+import socket
+import os
+from collections import deque
+
+import mediapipe as mp
+from ultralytics import YOLO
+
+try:
+    import serial
+except Exception:
+    serial = None
+
+# ============================================================
+# Settings
+# ============================================================
+CAMERA_INDEX = 0
+
+# YOLO - auto-detect finetuned model
+FINETUNED_MODEL = "yolo_phone_finetuning/vehicle_phone_detector/weights/best.pt"
+if os.path.exists(FINETUNED_MODEL):
+    YOLO_MODEL = FINETUNED_MODEL
+    YOLO_PHONE_CLASS_ID = 0  # finetuned: phone=0
+    print(f"✓ Using finetuned model: {FINETUNED_MODEL}")
+else:
+    YOLO_MODEL = "yolo11n.pt"
+    YOLO_PHONE_CLASS_ID = 67  # COCO: cell phone
+    print(f"⚠ No finetuned model. Using base model: {YOLO_MODEL}")
+
+YOLO_CONFIDENCE = 0.35
+
+# Phone usage
+HAND_DISTANCE_RATIO = 0.90
+PHONE_HOLD_SEC = 1.5
+PHONE_GAZE_SEC = 1.0
+
+# Drowsiness
+CALIBRATION_SEC = 2.0
+EYE_CLOSED_CAUTION_SEC = 1.0
+EYE_CLOSED_DROWSY_SEC = 2.0
+EYE_CLOSED_CRITICAL_SEC = 4.0
+
+BLINK_WINDOW_SEC = 30.0
+BLINK_CAUTION_COUNT = 8
+BLINK_HIGH_COUNT = 12
+BLINK_MIN_CLOSED_SEC = 0.08
+
+# MediaPipe landmarks
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+LEFT_IRIS = [468, 469, 470, 471, 472]
+RIGHT_IRIS = [473, 474, 475, 476, 477]
+LEFT_EYE_CORNERS = [33, 133]
+RIGHT_EYE_CORNERS = [362, 263]
+IMPORTANT_HAND_POINTS = [0, 4, 8, 12, 16, 20]
+
+# Calibration
+CAL_ITEMS = {
+    ord("1"): "CENTER_OPEN",
+    ord("2"): "CENTER_CLOSED",
+    ord("3"): "LEFT_OPEN",
+    ord("4"): "LEFT_CLOSED",
+    ord("5"): "RIGHT_OPEN",
+    ord("6"): "RIGHT_CLOSED",
+}
+CAL_REQUIRED = list(CAL_ITEMS.values())
+
+# Arduino
+try:
+    from safety_config import COM_PORT, BAUD_RATE, ARDUINO_STATE_SEND_INTERVAL
+except:
+    COM_PORT = "COM3"
+    BAUD_RATE = 115200
+    ARDUINO_STATE_SEND_INTERVAL = 0.25
+
+# Gazebo
+try:
+    from safety_config import LANE_UDP_PORT, DISTANCE_DANGER_CM, DISTANCE_WARNING_CM
+except:
+    LANE_UDP_PORT = 5005
+    DISTANCE_DANGER_CM = 20.0
+    DISTANCE_WARNING_CM = 60.0
+
+# ============================================================
+# Utility Functions
+# ============================================================
+def point_distance(x1, y1, x2, y2):
+    return math.hypot(x2 - x1, y2 - y1)
+
+
+def calculate_ear(face, indices, w, h):
+    """Calculate Eye Aspect Ratio"""
+    pts = []
+    for idx in indices:
+        lm = face[idx]
+        pts.append((int(lm.x * w), int(lm.y * h)))
+
+    v1 = point_distance(*pts[1], *pts[5])
+    v2 = point_distance(*pts[2], *pts[4])
+    horizontal = point_distance(*pts[0], *pts[3])
+
+    if horizontal <= 1e-6:
+        return 0.0, pts
+
+    ear = (v1 + v2) / (2.0 * horizontal)
+    return ear, pts
+
+
+def get_iris_center(face, indices):
+    """Get iris center from landmarks"""
+    x = sum(face[i].x for i in indices) / len(indices)
+    y = sum(face[i].y for i in indices) / len(indices)
+    return x, y
+
+
+def get_eye_ratio(face, iris_indices, corner_indices):
+    """Get gaze ratio (0=left, 0.5=center, 1=right)"""
+    iris_x, _ = get_iris_center(face, iris_indices)
+
+    x1 = face[corner_indices[0]].x
+    x2 = face[corner_indices[1]].x
+
+    eye_left = min(x1, x2)
+    eye_right = max(x1, x2)
+    eye_width = eye_right - eye_left
+
+    if eye_width < 0.001:
+        return None
+
+    return (iris_x - eye_left) / eye_width
+
+
+def put_text(frame, text, y, color=(255, 255, 255), scale=0.55, thickness=1):
+    """Standardized text rendering"""
+    cv2.putText(
+        frame, text, (20, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale, color, thickness,
+        cv2.LINE_AA,
+    )
+
+
+def state_color(state):
+    """Color code for status"""
+    if state in ("DROWSY", "CRITICAL", "PHONE USE", "LANE WARNING"):
+        return (0, 0, 255)
+    if "CAUTION" in state or state == "PHONE IN HAND":
+        return (0, 255, 255)
+    return (0, 255, 0)
+
+
+def put_shadow_text(frame, text, org, color, scale=0.65, thickness=2):
+    x, y = org
+    cv2.putText(
+        frame, text, (x + 2, y + 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale, (0, 0, 0), thickness + 2, cv2.LINE_AA
+    )
+    cv2.putText(
+        frame, text, (x, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale, color, thickness, cv2.LINE_AA
+    )
+
+
+# ============================================================
+# Arduino Serial Handler
+# ============================================================
+class ArduinoHandler:
+    def __init__(self, port=COM_PORT, baud=BAUD_RATE):
+        self.port = port
+        self.baud = baud
+        self.ser = None
+        self.last_send = time.time()
+        self.try_connect()
+
+    def try_connect(self):
+        if serial is None:
+            return
+        try:
+            self.ser = serial.Serial(self.port, self.baud, timeout=1)
+            print(f"✓ Arduino connected: {self.port}")
+        except Exception as e:
+            print(f"⚠ Arduino connection failed: {e}")
+            self.ser = None
+
+    def send_state(self, drowsy, phone, lane, distance_cm):
+        """Send state to Arduino"""
+        if self.ser is None or not self.ser.is_open:
+            return
+
+        now = time.time()
+        if now - self.last_send < ARDUINO_STATE_SEND_INTERVAL:
+            return
+
+        drowsy_flag = 1 if drowsy else 0
+        phone_flag = 1 if phone else 0
+        lane_flag = 1 if lane else 0
+        dist_val = int(distance_cm) if distance_cm is not None else 0
+
+        packet = f"${drowsy_flag},{phone_flag},{lane_flag},{dist_val}\n"
+
+        try:
+            self.ser.write(packet.encode())
+            self.last_send = now
+        except Exception as e:
+            print(f"Arduino send error: {e}")
+            self.ser = None
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+
+
+# ============================================================
+# Gazebo UDP Handler
+# ============================================================
+class GazeboHandler:
+    def __init__(self, port=LANE_UDP_PORT):
+        self.port = port
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.current_lane = 0
+        self.last_received = 0.0
+
+        try:
+            self.sock.bind(("0.0.0.0", port))
+            self.sock.setblocking(False)
+            print(f"✓ Gazebo UDP listening on 0.0.0.0:{port}")
+        except Exception as e:
+            print(f"⚠ Gazebo UDP failed: {e}")
+            self.sock = None
+
+    def receive_lane(self):
+        """LANE:1 = DANGER/LANE LOST, LANE:0 = WARNING/NORMAL."""
+        if self.sock is None:
+            return self.current_lane
+
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(1024)
+            except BlockingIOError:
+                break
+            except Exception:
+                break
+
+            msg = data.decode("utf-8", errors="ignore").strip()
+
+            if msg == "LANE:1":
+                self.current_lane = 1
+                self.last_received = time.monotonic()
+            elif msg == "LANE:0":
+                self.current_lane = 0
+                self.last_received = time.monotonic()
+
+        # Sender sends repeatedly; clear stale state if communication stops.
+        if self.last_received and time.monotonic() - self.last_received > 1.5:
+            self.current_lane = 0
+
+        return self.current_lane
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+
+
+# ============================================================
+# Main
+# ============================================================
+def main():
+    print("Loading YOLO...")
+    model = YOLO(YOLO_MODEL)
+    print("YOLO loaded")
+
+    # MediaPipe - version compatibility handling
+    try:
+        # Try new API (1.0+)
+        from mediapipe.tasks import vision
+        face_mesh_options = vision.FaceLandmarkerOptions(
+            base_options=vision.BaseOptions(model_asset_path=None),
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5
+        )
+        face_mesh = vision.FaceLandmarker.create_from_options(face_mesh_options)
+        use_new_api = True
+        print("✓ Using MediaPipe v1.0+ API")
+    except:
+        # Fallback to legacy API (0.x)
+        face_mesh = mp.solutions.face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        use_new_api = False
+        print("✓ Using MediaPipe legacy API")
+
+    try:
+        if use_new_api:
+            hand_options = vision.HandLandmarkerOptions(
+                base_options=vision.BaseOptions(model_asset_path=None),
+                num_hands=2,
+                min_hand_detection_confidence=0.5
+            )
+            hands = vision.HandLandmarker.create_from_options(hand_options)
+        else:
+            hands = mp.solutions.hands.Hands(
+                static_image_mode=False,
+                max_num_hands=2,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+    except:
+        hands = mp.solutions.hands.Hands(
+            static_image_mode=False,
+            max_num_hands=2,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+    if not cap.isOpened():
+        raise SystemExit(f"Camera {CAMERA_INDEX} open failed. Try CAMERA_INDEX = 1 or 2.")
+
+    # Initialize handlers
+    arduino = ArduinoHandler()
+    gazebo = GazeboHandler()
+
+    # Calibration state
+    cal_name = None
+    cal_started = None
+    cal_ear_samples = []
+    cal_gaze_samples = []
+    cal_results = {}
+    gaze_calibration = {"CENTER": None, "LEFT": None, "RIGHT": None}
+    personal_ear_threshold = None
+    low_boundary = None
+    high_boundary = None
+    gaze_calibration_complete = False
+
+    # Drowsiness state
+    blink_events = deque()
+    eye_was_closed = False
+    closed_started = None
+
+    # Phone state
+    phone_hold_started = None
+    phone_hold_time = 0.0
+    gaze_phone_started = None
+    gaze_phone_time = 0.0
+
+    # External data
+    lane_departure = 0
+    distance_cm = None
+
+    print()
+    print("=" * 50)
+    print(" DRIVER MONITOR (v2) - With Arduino/Gazebo")
+    print("=" * 50)
+    print("Personalization:")
+    print("1 : CENTER - EYES OPEN | 2 : CENTER - EYES CLOSED")
+    print("3 : LEFT - EYES OPEN | 4 : LEFT - EYES CLOSED")
+    print("5 : RIGHT - EYES OPEN | 6 : RIGHT - EYES CLOSED")
+    print(f"Hold each for ~{CALIBRATION_SEC:.0f}s")
+    print()
+    print("Other: R reset blink | Q/ESC quit")
+    print("=" * 50)
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            print("Frame read error")
+            break
+
+        now = time.monotonic()
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # ====================================================
+        # 1) YOLO phone detection
+        # ====================================================
+        yolo_start = time.perf_counter()
+        results = model.predict(
+            frame,
+            classes=[YOLO_PHONE_CLASS_ID],
+            conf=YOLO_CONFIDENCE,
+            verbose=False,
+        )
+        yolo_ms = (time.perf_counter() - yolo_start) * 1000.0
+
+        phone_detected = False
+        phone_confidence = 0.0
+        phone_box = None
+
+        for result in results:
+            if result.boxes is None:
+                continue
+            for box in result.boxes:
+                conf = float(box.conf[0])
+                if conf <= phone_confidence:
+                    continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                phone_detected = True
+                phone_confidence = conf
+                phone_box = (x1, y1, x2, y2)
+
+        # ====================================================
+        # 3) Hand detection
+        # ====================================================
+        hand_result = hands.process(rgb)
+        hand_detected = False
+        hand_near_phone = False
+        closest_hand_point = None
+        phone_center_x = None
+        phone_center_y = None
+        hand_distance_threshold = None
+
+        if phone_box is not None:
+            x1, y1, x2, y2 = phone_box
+            phone_center_x = (x1 + x2) // 2
+            phone_center_y = (y1 + y2) // 2
+            phone_size = max(x2 - x1, y2 - y1)
+            hand_distance_threshold = phone_size * HAND_DISTANCE_RATIO
+
+        if hand_result.multi_hand_landmarks:
+            hand_detected = True
+
+            for hand in hand_result.multi_hand_landmarks:
+                for landmark_id in IMPORTANT_HAND_POINTS:
+                    lm = hand.landmark[landmark_id]
+                    hx = int(lm.x * w)
+                    hy = int(lm.y * h)
+
+                    cv2.circle(frame, (hx, hy), 3, (255, 0, 255), -1)
+
+                    if (
+                        phone_center_x is not None
+                        and phone_center_y is not None
+                        and hand_distance_threshold is not None
+                    ):
+                        distance = point_distance(
+                            hx, hy, phone_center_x, phone_center_y
+                        )
+
+                        if distance < hand_distance_threshold:
+                            hand_near_phone = True
+                            closest_hand_point = (hx, hy)
+
+        # ====================================================
+        # Face processing
+        # ====================================================
+        face_result = face_mesh.process(rgb)
+
+        ear = None
+        eye_closed = False
+        closed_duration = 0.0
+        drowsy_state = "NO FACE"
+        gaze_ratio = None
+        gaze_direction = "UNKNOWN"
+        face_center_x = None
+
+        if face_result.multi_face_landmarks:
+            face = face_result.multi_face_landmarks[0].landmark
+
+            # EAR calculation
+            left_ear, left_eye_pts = calculate_ear(face, LEFT_EYE, w, h)
+            right_ear, right_eye_pts = calculate_ear(face, RIGHT_EYE, w, h)
+            ear = (left_ear + right_ear) / 2.0
+
+            for px, py in left_eye_pts + right_eye_pts:
+                cv2.circle(frame, (px, py), 2, (0, 255, 0), -1)
+
+            # Gaze ratio
+            if len(face) >= 478:
+                left_ratio = get_eye_ratio(face, LEFT_IRIS, LEFT_EYE_CORNERS)
+                right_ratio = get_eye_ratio(face, RIGHT_IRIS, RIGHT_EYE_CORNERS)
+
+                if left_ratio is not None and right_ratio is not None:
+                    gaze_ratio = (left_ratio + right_ratio) / 2.0
+
+                left_ix, left_iy = get_iris_center(face, LEFT_IRIS)
+                right_ix, right_iy = get_iris_center(face, RIGHT_IRIS)
+
+                cv2.circle(frame, (int(left_ix * w), int(left_iy * h)), 3, (255, 255, 0), -1)
+                cv2.circle(frame, (int(right_ix * w), int(right_iy * h)), 3, (255, 255, 0), -1)
+
+            # Face center
+            face_center_x = int(((face[234].x + face[454].x) / 2.0) * w)
+
+            # ------------------------------------------------
+            # Calibration collection
+            # ------------------------------------------------
+            if cal_name is not None:
+                cal_ear_samples.append(ear)
+
+                if cal_name.endswith("_OPEN") and gaze_ratio is not None:
+                    cal_gaze_samples.append(gaze_ratio)
+
+                elapsed = now - cal_started
+
+                if elapsed >= CALIBRATION_SEC and len(cal_ear_samples) > 5:
+                    ear_mean = statistics.mean(cal_ear_samples)
+                    gaze_mean = (
+                        statistics.mean(cal_gaze_samples)
+                        if cal_gaze_samples
+                        else None
+                    )
+
+                    cal_results[cal_name] = {
+                        "ear": ear_mean,
+                        "gaze": gaze_mean,
+                    }
+
+                    print(
+                        f"CAL SAVED: {cal_name} | "
+                        f"EAR={ear_mean:.4f} | "
+                        f"GAZE={gaze_mean if gaze_mean is not None else 'N/A'}"
+                    )
+
+                    cal_name = None
+                    cal_started = None
+                    cal_ear_samples = []
+                    cal_gaze_samples = []
+
+                    # Build EAR threshold
+                    if all(name in cal_results for name in CAL_REQUIRED):
+                        open_values = [
+                            cal_results[name]["ear"]
+                            for name in CAL_REQUIRED
+                            if name.endswith("_OPEN")
+                        ]
+                        closed_values = [
+                            cal_results[name]["ear"]
+                            for name in CAL_REQUIRED
+                            if name.endswith("_CLOSED")
+                        ]
+
+                        open_mean = statistics.mean(open_values)
+                        closed_mean = statistics.mean(closed_values)
+                        personal_ear_threshold = (open_mean + closed_mean) / 2.0
+
+                        for direction in ("CENTER", "LEFT", "RIGHT"):
+                            key = f"{direction}_OPEN"
+                            gaze_calibration[direction] = cal_results[key]["gaze"]
+
+                        if all(
+                            gaze_calibration[d] is not None
+                            for d in ("CENTER", "LEFT", "RIGHT")
+                        ):
+                            center_value = gaze_calibration["CENTER"]
+                            left_value = gaze_calibration["LEFT"]
+                            right_value = gaze_calibration["RIGHT"]
+
+                            b1 = (left_value + center_value) / 2.0
+                            b2 = (center_value + right_value) / 2.0
+
+                            low_boundary = min(b1, b2)
+                            high_boundary = max(b1, b2)
+                            gaze_calibration_complete = True
+
+                        print()
+                        print("=" * 50)
+                        print("PERSONALIZATION COMPLETE")
+                        print(f"EAR threshold = {personal_ear_threshold:.4f}")
+                        if gaze_calibration_complete:
+                            print(
+                                f"GAZE LEFT={gaze_calibration['LEFT']:.4f} "
+                                f"CENTER={gaze_calibration['CENTER']:.4f} "
+                                f"RIGHT={gaze_calibration['RIGHT']:.4f}"
+                            )
+                        print("=" * 50)
+
+            # ------------------------------------------------
+            # Eye closure detection
+            # ------------------------------------------------
+            if personal_ear_threshold is not None and cal_name is None:
+                eye_closed = ear < personal_ear_threshold
+
+                if eye_closed:
+                    if not eye_was_closed:
+                        closed_started = now
+
+                    if closed_started is not None:
+                        closed_duration = now - closed_started
+                else:
+                    if eye_was_closed and closed_started is not None:
+                        duration = now - closed_started
+                        if duration >= BLINK_MIN_CLOSED_SEC:
+                            blink_events.append(now)
+
+                    closed_started = None
+                    closed_duration = 0.0
+
+                eye_was_closed = eye_closed
+
+                while blink_events and now - blink_events[0] > BLINK_WINDOW_SEC:
+                    blink_events.popleft()
+
+                blink_count = len(blink_events)
+
+                # Drowsiness state (no PERCLOS)
+                if closed_duration >= EYE_CLOSED_CRITICAL_SEC:
+                    drowsy_state = "CRITICAL"
+                elif closed_duration >= EYE_CLOSED_DROWSY_SEC:
+                    drowsy_state = "DROWSY"
+                elif closed_duration >= EYE_CLOSED_CAUTION_SEC:
+                    drowsy_state = "CAUTION"
+                elif blink_count >= BLINK_HIGH_COUNT:
+                    drowsy_state = "CAUTION-HIGH-FREQ"
+                elif blink_count >= BLINK_CAUTION_COUNT:
+                    drowsy_state = "CAUTION-FREQ"
+                else:
+                    drowsy_state = "NORMAL"
+            else:
+                blink_count = len(blink_events)
+                drowsy_state = "CALIBRATION"
+
+            # ------------------------------------------------
+            # Gaze direction
+            # ------------------------------------------------
+            if (
+                gaze_calibration_complete
+                and gaze_ratio is not None
+                and not eye_closed
+            ):
+                left_value = gaze_calibration["LEFT"]
+                right_value = gaze_calibration["RIGHT"]
+
+                if left_value < right_value:
+                    if gaze_ratio < low_boundary:
+                        gaze_direction = "LEFT"
+                    elif gaze_ratio > high_boundary:
+                        gaze_direction = "RIGHT"
+                    else:
+                        gaze_direction = "CENTER"
+                else:
+                    if gaze_ratio > high_boundary:
+                        gaze_direction = "LEFT"
+                    elif gaze_ratio < low_boundary:
+                        gaze_direction = "RIGHT"
+                    else:
+                        gaze_direction = "CENTER"
+            elif eye_closed:
+                gaze_direction = "UNKNOWN"
+
+        else:
+            eye_was_closed = False
+            closed_started = None
+            drowsy_state = "NO FACE"
+            blink_count = len(blink_events)
+
+        # Keep blink history
+        while blink_events and now - blink_events[0] > BLINK_WINDOW_SEC:
+            blink_events.popleft()
+        blink_count = len(blink_events)
+
+        # ====================================================
+        # 3) Hand detection
+        # ====================================================
+        hand_detected = False
+        hand_near_phone = False
+        closest_hand_point = None
+        phone_center_x = None
+        phone_center_y = None
+        hand_distance_threshold = None
+
+        if phone_box is not None:
+            x1, y1, x2, y2 = phone_box
+            phone_center_x = (x1 + x2) // 2
+            phone_center_y = (y1 + y2) // 2
+            phone_size = max(x2 - x1, y2 - y1)
+            hand_distance_threshold = phone_size * HAND_DISTANCE_RATIO
+
+        if hand_result.multi_hand_landmarks:
+            hand_detected = True
+
+            for hand in hand_result.multi_hand_landmarks:
+                for landmark_id in IMPORTANT_HAND_POINTS:
+                    lm = hand.landmark[landmark_id]
+                    hx = int(lm.x * w)
+                    hy = int(lm.y * h)
+
+                    cv2.circle(frame, (hx, hy), 3, (255, 0, 255), -1)
+
+                    if (
+                        phone_center_x is not None
+                        and phone_center_y is not None
+                        and hand_distance_threshold is not None
+                    ):
+                        distance = point_distance(
+                            hx, hy, phone_center_x, phone_center_y
+                        )
+
+                        if distance < hand_distance_threshold:
+                            hand_near_phone = True
+                            closest_hand_point = (hx, hy)
+
+        # ====================================================
+        # 4) Phone usage
+        # ====================================================
+        phone_in_hand = (
+            phone_detected
+            and hand_detected
+            and hand_near_phone
+        )
+
+        if phone_in_hand:
+            if phone_hold_started is None:
+                phone_hold_started = now
+            phone_hold_time = now - phone_hold_started
+        else:
+            phone_hold_started = None
+            phone_hold_time = 0.0
+
+        phone_direction = "UNKNOWN"
+
+        if phone_center_x is not None and face_center_x is not None:
+            center_margin = w * 0.10
+
+            if phone_center_x < face_center_x - center_margin:
+                phone_direction = "LEFT"
+            elif phone_center_x > face_center_x + center_margin:
+                phone_direction = "RIGHT"
+            else:
+                phone_direction = "CENTER"
+
+        looking_at_phone = (
+            gaze_calibration_complete
+            and phone_detected
+            and gaze_direction != "UNKNOWN"
+            and phone_direction != "UNKNOWN"
+            and gaze_direction == phone_direction
+        )
+
+        if looking_at_phone:
+            if gaze_phone_started is None:
+                gaze_phone_started = now
+            gaze_phone_time = now - gaze_phone_started
+        else:
+            gaze_phone_started = None
+            gaze_phone_time = 0.0
+
+        hold_condition = phone_hold_time >= PHONE_HOLD_SEC
+        gaze_condition = gaze_phone_time >= PHONE_GAZE_SEC
+
+        phone_use = (
+            gaze_calibration_complete
+            and phone_detected
+            and hand_near_phone
+            and hold_condition
+            and gaze_condition
+        )
+
+        # ====================================================
+        # 5) External data (Arduino/Gazebo)
+        # ====================================================
+        lane_departure = gazebo.receive_lane()
+
+        # ====================================================
+        # 6) Integrated status
+        # ====================================================
+        drowsy_risk = drowsy_state in ("DROWSY", "CRITICAL")
+        lane_risk = bool(lane_departure)
+
+        major_count = sum([
+            bool(drowsy_risk),
+            bool(phone_use),
+            bool(lane_risk),
+        ])
+
+        if major_count >= 2:
+            overall_state = "CRITICAL"
+
+            reasons = []
+            if drowsy_risk:
+                reasons.append("DROWSINESS")
+            if phone_use:
+                reasons.append("PHONE USE")
+            if lane_risk:
+                reasons.append("LANE RISK")
+
+            overall_reason = " + ".join(reasons)
+
+        elif drowsy_risk:
+            overall_state = drowsy_state
+            overall_reason = "DROWSINESS"
+
+        elif phone_use:
+            overall_state = "PHONE USE"
+            overall_reason = "PHONE USE"
+
+        elif lane_risk:
+            overall_state = "LANE WARNING"
+            overall_reason = "DANGER / LANE LOST"
+
+        elif "CAUTION" in drowsy_state:
+            overall_state = "CAUTION"
+            overall_reason = "DROWSINESS WARNING"
+
+        elif phone_in_hand:
+            overall_state = "PHONE IN HAND"
+            overall_reason = "PHONE HOLDING"
+
+        elif phone_detected:
+            overall_state = "PHONE DETECTED"
+            overall_reason = "PHONE VISIBLE"
+
+        else:
+            overall_state = "NORMAL"
+            overall_reason = "NORMAL"
+
+        # ====================================================
+        # 7) Draw
+        # ====================================================
+        if phone_box is not None:
+            x1, y1, x2, y2 = phone_box
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            cv2.putText(
+                frame,
+                f"PHONE {phone_confidence:.2f}",
+                (x1, max(25, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+            )
+
+            if closest_hand_point is not None:
+                cv2.line(
+                    frame,
+                    closest_hand_point,
+                    (phone_center_x, phone_center_y),
+                    (255, 0, 255),
+                    2,
+                )
+
+        # ====================================================
+        # 8) UI text - readability focused
+        # ====================================================
+        color = state_color(overall_state)
+        GREEN = (0, 255, 0)
+        YELLOW = (0, 255, 255)
+        RED = (0, 0, 255)
+        WHITE = (245, 245, 245)
+
+        put_shadow_text(
+            frame,
+            f"DRIVER STATUS : {overall_state}",
+            (18, 34),
+            color,
+            scale=0.78,
+            thickness=2,
+        )
+        put_shadow_text(
+            frame,
+            f"REASON : {overall_reason}",
+            (18, 64),
+            color,
+            scale=0.56,
+            thickness=1,
+        )
+
+        if lane_risk:
+            cv2.rectangle(frame, (3, 3), (w - 4, h - 4), RED, 5)
+            put_shadow_text(
+                frame,
+                "WARNING ! LANE RISK",
+                (18, 104),
+                RED,
+                scale=0.88,
+                thickness=3,
+            )
+            put_shadow_text(
+                frame,
+                "GAZEBO : DANGER / LANE LOST -> LANE:1",
+                (18, 134),
+                RED,
+                scale=0.52,
+                thickness=2,
+            )
+        else:
+            put_shadow_text(
+                frame,
+                "LANE : SAFE (LANE:0)",
+                (18, 104),
+                GREEN,
+                scale=0.56,
+                thickness=2,
+            )
+
+        threshold_text = (
+            f"{personal_ear_threshold:.3f}"
+            if personal_ear_threshold is not None
+            else "CAL"
+        )
+        ear_text = f"{ear:.3f}" if ear is not None else "N/A"
+
+        put_shadow_text(
+            frame,
+            f"DROWSY : {drowsy_state}   EAR {ear_text}/{threshold_text}   CLOSED {closed_duration:.1f}s",
+            (18, 168),
+            state_color(drowsy_state),
+            scale=0.49,
+            thickness=1,
+        )
+
+        phone_ui = "USE" if phone_use else ("DETECTED" if phone_detected else "SAFE")
+        put_shadow_text(
+            frame,
+            f"PHONE : {phone_ui}   HOLD {phone_hold_time:.1f}s   GAZE {gaze_phone_time:.1f}s",
+            (18, 194),
+            RED if phone_use else (YELLOW if phone_detected else GREEN),
+            scale=0.49,
+            thickness=1,
+        )
+
+        gaze_ratio_text = f"{gaze_ratio:.3f}" if gaze_ratio is not None else "N/A"
+        put_shadow_text(
+            frame,
+            f"GAZE : {gaze_direction} ({gaze_ratio_text})   BLINK/{int(BLINK_WINDOW_SEC)}s : {blink_count}",
+            (18, 220),
+            WHITE,
+            scale=0.47,
+            thickness=1,
+        )
+
+        distance_text = f"{distance_cm:.0f} cm" if distance_cm is not None else "N/A"
+        put_shadow_text(
+            frame,
+            f"LANE BINARY : {int(lane_risk)}   DISTANCE : {distance_text}   YOLO : {phone_confidence:.2f}",
+            (18, 246),
+            RED if lane_risk else WHITE,
+            scale=0.47,
+            thickness=1,
+        )
+
+        y0 = 292
+        put_shadow_text(
+            frame,
+            "PERSONALIZATION  1~6",
+            (18, y0),
+            WHITE,
+            scale=0.48,
+            thickness=2,
+        )
+
+        order = [
+            "CENTER_OPEN",
+            "CENTER_CLOSED",
+            "LEFT_OPEN",
+            "LEFT_CLOSED",
+            "RIGHT_OPEN",
+            "RIGHT_CLOSED",
+        ]
+
+        for i, name in enumerate(order):
+            if name in cal_results:
+                prefix = "[OK]"
+                c = GREEN
+            elif cal_name == name:
+                prefix = "[NOW]"
+                c = YELLOW
+            else:
+                prefix = "[ ]"
+                c = WHITE
+
+            put_shadow_text(
+                frame,
+                f"{i+1}. {prefix} {name}",
+                (18, y0 + 22 + i * 23),
+                c,
+                scale=0.41,
+                thickness=1,
+            )
+
+        put_shadow_text(
+            frame,
+            "Q/ESC quit | R reset closure frequency",
+            (300, h - 18),
+            WHITE,
+            scale=0.40,
+            thickness=1,
+        )
+
+        cv2.imshow("Driver Monitor (v2) - Arduino/Gazebo", frame)
+
+        # ====================================================
+        # Send to Arduino
+        # ====================================================
+        arduino.send_state(
+            drowsy_risk,
+            phone_use,
+            lane_departure,
+            distance_cm,
+        )
+
+        # ====================================================
+        # Keyboard
+        # ====================================================
+        key = cv2.waitKey(1) & 0xFF
+
+        if key in CAL_ITEMS:
+            cal_name = CAL_ITEMS[key]
+            cal_started = time.monotonic()
+            cal_ear_samples = []
+            cal_gaze_samples = []
+
+            personal_ear_threshold = None
+            gaze_calibration_complete = False
+            low_boundary = None
+            high_boundary = None
+
+            print(
+                f"CAL START: {cal_name} "
+                f"({CALIBRATION_SEC:.1f}s)"
+            )
+
+        elif key == ord("r"):
+            blink_events.clear()
+            eye_was_closed = False
+            closed_started = None
+            print("Closure frequency history reset")
+
+        elif key in (ord("q"), 27):
+            break
+
+    cap.release()
+    face_mesh.close()
+    hands.close()
+    cv2.destroyAllWindows()
+    arduino.close()
+    gazebo.close()
+
+    print("\nDriver Monitor v2 closed")
+
+
+if __name__ == "__main__":
+    main()
